@@ -15,7 +15,7 @@ from .cpptypes import canon
 
 SCOPE_KINDS = {"NamespaceDecl", "CXXRecordDecl", "ClassTemplateSpecializationDecl"}
 TYPE_DECLS = {"CXXRecordDecl", "ClassTemplateSpecializationDecl", "EnumDecl", "TypedefDecl", "TypeAliasDecl",
-              "RecordDecl"}
+              "RecordDecl", "ClassTemplateDecl", "TypeAliasTemplateDecl"}
 
 _IDCHAIN = re.compile(r"(?<![A-Za-z0-9_:])((?:::)?[A-Za-z_][A-Za-z_0-9]*(?:::[A-Za-z_][A-Za-z_0-9]*)*)")
 _KEYWORDS = {"const", "volatile", "unsigned", "signed", "int", "char", "short", "long", "float", "double", "void",
@@ -59,6 +59,7 @@ class PrePass:
         self.index: dict = {}  # id -> node
         self.parent_scope: dict = {}  # decl id -> qualified scope of a scope decl
         self.known: set = set()  # qualified type names (classes, enums, typedefs)
+        self.using: dict = {}  # (scope, short name) -> qualified name from a using-declaration
 
     # pass 1: scopes, index, known names
     def collect(self):
@@ -87,12 +88,17 @@ class PrePass:
                 self.parent_scope[nid] = inner_scope
         if k in TYPE_DECLS and n.get("name") and not n.get("isImplicit"):
             self.known.add(canon(n["_qname"]))
+        if k == "UsingDecl" and n.get("name") and "::" in n["name"]:
+            # `using std::shared_ptr;` makes `shared_ptr` name `std::shared_ptr` in this scope
+            short = n["name"].rsplit("::", 1)[-1]
+            self.using[(scope, short)] = canon(n["name"])
         for c in n.get("inner") or []:
             self._collect(c, inner_scope)
 
     # pass 2: qualify type spellings
-    def rewrite(self, known_all: set):
+    def rewrite(self, known_all: set, using_all: dict):
         self.known_all = known_all
+        self.using_all = using_all
         self._rewrite(self.ast, "")
 
     def _rewrite(self, n, scope):
@@ -149,6 +155,9 @@ class PrePass:
                 cand = "::".join(parts[:i] + [name])
                 if cand in self.known_all:
                     return cand
+                u = self.using_all.get(("::".join(parts[:i]), name))
+                if u is not None:
+                    return u
             return name
 
         # only qualify outside template argument lists? No: args need it too.
@@ -159,9 +168,11 @@ def run_prepass(asts: dict):
     """Run both passes over all TUs; returns {tu_file: PrePass}."""
     pps = {f: PrePass(ast, f) for f, ast in asts.items()}
     known = set()
+    using = {}
     for pp in pps.values():
         pp.collect()
         known |= pp.known
+        using.update(pp.using)
     for pp in pps.values():
-        pp.rewrite(known)
+        pp.rewrite(known, using)
     return pps

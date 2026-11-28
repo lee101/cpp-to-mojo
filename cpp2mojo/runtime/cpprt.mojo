@@ -102,8 +102,8 @@ def cpp_delete_array[T: Deinitable](p: CPtr[T]):
 
 
 @always_inline
-def cpp_assign[T: ImplicitlyCopyable & Deinitable](mut x: T, v: T) -> ref[x] T:
-    """Class assignment used as an expression (`(a = b).f()`)."""
+def cpp_assign[T: ImplicitlyCopyable & Deinitable](mut x: T, v: T) -> T:
+    """Class assignment used as an expression: assigns, and yields (a copy of) the new value."""
     x = v
     return x
 
@@ -670,6 +670,67 @@ struct CppUniquePtr[T: Deinitable](Movable):
     def take(mut self) -> Self:
         """`std::move(u)`: the new owner; u becomes null."""
         return Self(self.release())
+
+
+def cpp_delete_addr[T: Deinitable](a: Int):
+    cpp_delete(CPtr[T](addr=a))
+
+
+struct CppSharedPtr[T: Deinitable](ImplicitlyCopyable, Movable):
+    """std::shared_ptr<T>: a pointer plus a heap reference count and a deleter that destroys
+    the object as the type it was created with (so shared_ptr<Base> deletes a Derived)."""
+
+    var _p: CPtr[Self.T]
+    var _rc: CPtr[Int]
+    var _del: CFn[def(Int) thin]
+
+    def __init__(out self):
+        self._p = CPtr[Self.T]()
+        self._rc = CPtr[Int]()
+        self._del = CFn[def(Int) thin]()
+
+    def __init__(out self, p: CPtr[Self.T]):
+        self._p = p
+        self._rc = heap_zeroed[Int](1)
+        self._rc[] = 1
+        self._del = CFn[def(Int) thin](cpp_delete_addr[Self.T])
+
+    def __init__(out self, *, raw: CPtr[Self.T], rc: CPtr[Int], deleter: CFn[def(Int) thin]):
+        """Share an existing control block (the caller has already counted this owner)."""
+        self._p = raw
+        self._rc = rc
+        self._del = deleter
+
+    def __init__(out self, *, copy: Self):
+        self._p = copy._p
+        self._rc = copy._rc
+        self._del = copy._del
+        if self._rc:
+            self._rc[] += 1
+
+    def __deinit__(deinit self):
+        if self._rc:
+            self._rc[] -= 1
+            if self._rc[] == 0:
+                if self._p:
+                    self._del.get()(self._p.addr())
+                external_call["free", NoneType](self._rc.addr())
+
+    @always_inline
+    def get(self) -> CPtr[Self.T]:
+        return self._p
+
+    def use_count(self) -> Int64:
+        return Int64(self._rc[]) if self._rc else 0
+
+    def upcast[U: Deinitable](self) -> CppSharedPtr[U]:
+        """shared_ptr<Derived> -> shared_ptr<Base> (single inheritance: same address)."""
+        if self._rc:
+            self._rc[] += 1
+        return CppSharedPtr[U](raw=self._p.cast[U](), rc=self._rc, deleter=self._del)
+
+    def reset(mut self):
+        self = Self()
 
 
 # ----------------------------------------------------------------------------- algorithms

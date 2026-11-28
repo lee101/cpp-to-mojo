@@ -629,6 +629,9 @@ class CppTranslator(D.Translator):
         # method names
         for r in cpp_recs:
             self.name_methods(r)
+            for m in r.methods:
+                if getattr(m, "alias_of", None) is not None:
+                    m.mojo_name = m.alias_of.mojo_name
         self.name_functions()
         # topological order (bases first)
         order, seen = [], set()
@@ -680,12 +683,36 @@ class CppTranslator(D.Translator):
         if p.get("kind") == "MemberExpr" and p.get("isArrow"):
             return False
         if p.get("kind") == "UnaryOperator" and p.get("opcode") == "*":
-            pp = parents.get(id(p))
-            # `*this` returned by reference or passed by const reference is fine; copied is fine
-            return False if pp is None or pp.get("kind") in ("ReturnStmt", "ImplicitCastExpr", "CXXConstructExpr", "MemberExpr") else True
+            return False  # `*this` is the object itself (Mojo `self`), not a pointer value
         return True
 
+    def merge_const_pairs(self, r):
+        """`T& f(args)` + `T f(args) const` (or `const T& f(args) const`): Mojo cannot overload
+        on the mutability of self, so the non-const accessor is emitted once with `ref self`
+        and calls of the const one use it too."""
+        by_key = {}
+        for m in r.methods:
+            if m.kind != "method" or m.implicit:
+                continue
+            by_key.setdefault((m.name, _param_key(m.node)), []).append(m)
+        for (name, pk), ms in by_key.items():
+            if len(ms) != 2:
+                continue
+            c = [m for m in ms if m.const]
+            nc = [m for m in ms if not m.const]
+            if len(c) != 1 or len(nc) != 1:
+                continue
+            ft = self.prog.env.resolve(nc[0].ctype)
+            if not (isinstance(ft, T.Func) and isinstance(ft.ret, Ref)):
+                continue
+            nc[0].ref_self = True
+            c[0].alias_of = nc[0]
+
     def name_methods(self, r):
+        self.merge_const_pairs(r)
+        for m in r.methods:
+            if getattr(m, "alias_of", None) is not None:
+                m.skip_emit = True
         groups = {}
         for m in r.methods:
             if m.mojo_name:
@@ -714,8 +741,12 @@ class CppTranslator(D.Translator):
             if base in ("copy", "_zero"):
                 base += "_"
             groups.setdefault(base, []).append(m)
+        for base in list(groups):
+            groups[base] = [m for m in groups[base] if not getattr(m, "skip_emit", False)]
         field_names = {f.mojo_name for f in r.fields}
         for base, ms in groups.items():
+            if not ms:
+                continue
             nm = base + "_" if base in field_names else base
             if len(ms) == 1:
                 ms[0].mojo_name = nm
@@ -1015,6 +1046,8 @@ class CppTranslator(D.Translator):
             return "def __deinit__(deinit self):", pre
         rec = self.prog.records[("struct", fi.record)]
         selfp = "self" if fi.const else "mut self"
+        if getattr(fi, "ref_self", False):
+            selfp = "ref self"
         if rec.is_lambda and fi.const:
             selfp = "self"
         return f"def {fi.mojo_name}({', '.join([selfp] + ps)}){raises}{ret}:", pre
@@ -1070,9 +1103,24 @@ class CppTranslator(D.Translator):
                     return
                 raise Unsupported("reference to a local returned")
             if k == "ArraySubscriptExpr":
+                if self._this_field_array(e) is not None:
+                    roots.add("self")
+                    return
                 roots.add("MutUntrackedOrigin")
                 return
-            if k in ("CXXOperatorCallExpr", "CXXMemberCallExpr", "CallExpr"):
+            if k in ("CXXOperatorCallExpr", "CXXMemberCallExpr"):
+                obj = _inner(e)[1] if k == "CXXOperatorCallExpr" and len(_inner(e)) > 1 else (
+                    _inner(_inner(e)[0])[0] if k == "CXXMemberCallExpr" and _inner(_inner(e)[0]) else None)
+                if obj is not None:
+                    o = _strip_temps(obj)
+                    while o.get("kind") == "ImplicitCastExpr" and o.get("castKind") in ("NoOp",):
+                        o = _inner(o)[0]
+                    if o.get("kind") == "UnaryOperator" and o.get("opcode") == "*" and _strip_temps(_inner(o)[0]).get("kind") == "CXXThisExpr":
+                        roots.add("self")
+                        return
+                roots.add("MutUntrackedOrigin")
+                return
+            if k == "CallExpr":
                 roots.add("MutUntrackedOrigin")
                 return
             raise Unsupported(f"reference return of `{k}`")
@@ -1100,6 +1148,23 @@ class CppTranslator(D.Translator):
             return ", ".join(sorted(roots))  # several reference parameters: a union origin
         raise Unsupported("reference return with mixed origins")
 
+    def _this_field_array(self, e):
+        """`this->arr[i]` with an inline array field of length > 1 -> the field's Mojo name."""
+        b = _inner(e)[0]
+        while b.get("kind") in ("ImplicitCastExpr", "ParenExpr") and b.get("castKind", "ArrayToPointerDecay") in ("ArrayToPointerDecay", "NoOp"):
+            b = _inner(b)[0]
+        if b.get("kind") != "MemberExpr" or not b.get("isArrow"):
+            return None
+        t = self.prog.env.resolve(CT.parse(b["type"]["qualType"]))
+        if not isinstance(t, T.Array) or (t.size or 0) <= 1:
+            return None
+        o = _inner(b)[0]
+        while o.get("kind") == "ImplicitCastExpr":
+            o = _inner(o)[0]
+        if o.get("kind") != "CXXThisExpr":
+            return None
+        return self.prog.field_names.get(b.get("referencedMemberDecl")) or ident(b.get("name"))
+
     def _self_fields(self, e, out) -> bool:
         """Collect first-level `this->field` names of a return expression; False for `*this`."""
         e = _strip_temps(e)
@@ -1112,6 +1177,13 @@ class CppTranslator(D.Translator):
             return self._self_fields(_inner(e)[0], out)
         if k == "UnaryOperator":
             return False
+        if k in ("CXXOperatorCallExpr", "CXXMemberCallExpr"):
+            return False  # `return *this op= x;` -> the whole object
+        if k == "ArraySubscriptExpr":
+            f = self._this_field_array(e)
+            if f is not None:
+                out.add(f)
+                return True
         if k == "MemberExpr":
             base = _inner(e)[0]
             b = base
@@ -1449,7 +1521,7 @@ class CppTranslator(D.Translator):
         user_copy = None
         user_default = None
         for mi in info.methods:
-            if mi.implicit or not self.has_body(mi.node):
+            if mi.implicit or not self.has_body(mi.node) or getattr(mi, "skip_emit", False):
                 continue
             if mi.kind == "ctor" and info.ctor_kind(_func_type_text(mi.node)) == "move":
                 continue  # Mojo moves are bitwise; a C++ move constructor is not needed
@@ -1549,39 +1621,64 @@ class CppTranslator(D.Translator):
                 return m
         return None
 
-    def slot_sig(self, owner, name, with_names=False):
-        """(params text with `this`, args text, ret text, fn type) of a vtable slot."""
+    def slot_sig(self, owner, name):
+        """Calling convention of a vtable slot.
+
+        Mojo 1.2 miscompiles `mut` and borrowed-struct arguments passed through thin function
+        pointers at -O3 (and temporaries' stores are dropped once their address escapes), so
+        slot functions only take scalars and pointers: struct arguments are copied into the
+        shadow stack by the dispatcher, non-const references are passed as pointers (the
+        caller keeps such locals in shadow-stack memory, see CppLowerer.analyse).
+
+        Returns a dict: disp_params / thunk_params / call_args (dispatcher -> slot) /
+        impl_args (thunk -> method) / copies (dispatcher prologue) / ret / raises / ftype.
+        """
         env = self.prog.env
         orec = self.prog.records[("struct", owner)]
         m = self.slot_method(owner, name)
         ft = env.resolve(m.ctype)
-        ps = [f"this: CPtr[{orec.mojo_name}]"]
-        tps = [f"CPtr[{orec.mojo_name}]"]
-        args = []
+        d = {"disp_params": [f"this: CPtr[{orec.mojo_name}]"], "thunk_params": [f"this: CPtr[{orec.mojo_name}]"],
+             "types": [f"CPtr[{orec.mojo_name}]"], "call_args": ["this"], "impl_args": [], "copies": []}
         for i, p in enumerate(ft.params):
-            if isinstance(p, Ref):
-                if p.rvalue or (not p.to.const and not env.is_std(p.to, "ostream")):
-                    conv = "mut " if not p.rvalue else "var "
-                else:
-                    conv = ""
+            a = f"a{i}"
+            if isinstance(p, Ref) and env.is_std(p.to, "ostream"):
                 mt = env.mojo(p.to)
-            else:
-                conv = ""
-                mt = env.mojo(p)
-            ps.append(f"{conv}a{i}: {mt}")
-            tps.append(f"{conv}{mt}")
-            args.append(f"a{i}")
-        raises = " raises" if m.raises else ""
+                d["disp_params"].append(f"{a}: {mt}")
+                d["thunk_params"].append(f"{a}: {mt}")
+                d["types"].append(mt)
+                d["call_args"].append(a)
+                d["impl_args"].append(a)
+                continue
+            if isinstance(p, Ref) and not p.rvalue and not p.to.const:
+                mt = env.mojo(p.to)
+                d["disp_params"].append(f"mut {a}: {mt}")
+                d["thunk_params"].append(f"{a}: CPtr[{mt}]")
+                d["types"].append(f"CPtr[{mt}]")
+                d["call_args"].append(f"addr_of({a})")
+                d["impl_args"].append(f"{a}[]")
+                continue
+            t = strip_ref(p)
+            mt = env.mojo(t)
+            if env.is_record(t) or env.is_std(t):
+                d["disp_params"].append(f"{a}: {mt}")
+                d["thunk_params"].append(f"{a}: CPtr[{mt}]")
+                d["types"].append(f"CPtr[{mt}]")
+                d["copies"].append((f"_p{i}", mt, a))
+                d["call_args"].append(f"_p{i}")
+                d["impl_args"].append(f"{a}[]")
+                continue
+            d["disp_params"].append(f"{a}: {mt}")
+            d["thunk_params"].append(f"{a}: {mt}")
+            d["types"].append(mt)
+            d["call_args"].append(a)
+            d["impl_args"].append(a)
+        d["raises"] = " raises" if m.raises else ""
         rt = ft.ret
         if isinstance(rt, Ref):
-            ret = f" -> ref[MutUntrackedOrigin] {env.mojo(rt.to)}"
             raise Unsupported("virtual method returning a reference")
-        elif env.is_void(rt):
-            ret = ""
-        else:
-            ret = f" -> {env.mojo(rt)}"
-        ftype = f"def({', '.join(tps)}) thin{raises}{ret}"
-        return ps, args, ret, ftype, raises
+        d["ret"] = "" if env.is_void(rt) else f" -> {env.mojo(rt)}"
+        d["ftype"] = f"def({', '.join(d['types'])}) thin{d['raises']}{d['ret']}"
+        return d
 
     def vtable_members(self, info) -> list:
         out = []
@@ -1590,19 +1687,20 @@ class CppTranslator(D.Translator):
         # thunks: one per slot of this class's vtable
         for owner, name in info.all_slots:
             try:
-                ps, args, ret, ftype, raises = self.slot_sig(owner, name)
+                d = self.slot_sig(owner, name)
             except Unsupported as u:
                 out.append(f"    # TODO(cpp-to-mojo): vtable slot {name}: {u.reason}")
                 continue
+            ret = d["ret"]
             impl = info.final.get((owner, name))
-            lines = ["    @staticmethod", f"    def _vt_{mangle(owner)}_{name}({', '.join(ps)}){raises}{ret}:"]
+            lines = ["    @staticmethod", f"    def _vt_{mangle(owner)}_{name}({', '.join(d['thunk_params'])}){d['raises']}{ret}:"]
             if impl is None:
                 lines.append(f'        abort("pure virtual method called: {name}")')
                 if ret:
                     lines[-1] = f'        return todo_val[{ret[4:]}]("pure virtual method called: {name}")'
             else:
                 irec = prog.records[("struct", impl.record)]
-                call = f"this.cast[{irec.mojo_name}]()[].{impl.mojo_name}({', '.join(args)})"
+                call = f"this.cast[{irec.mojo_name}]()[].{impl.mojo_name}({', '.join(d['impl_args'])})"
                 lines.append(f"        return {call}" if ret else f"        {call}")
             out.append("\n".join(lines))
         if info.virtual_dtor_owner:
@@ -1617,13 +1715,31 @@ class CppTranslator(D.Translator):
             cur = prog.records[("struct", cur.bases[0])]
         for name, m in info.vslots:
             try:
-                ps, args, ret, ftype, raises = self.slot_sig(info.key, name)
-            except Unsupported as u:
+                d = self.slot_sig(info.key, name)
+            except Unsupported:
                 continue
-            call = f"this[]{path}._vptr.cast[{M}_vtable]()[].{name}.get()({', '.join(['this'] + args)})"
-            pre = "try " if False else ""
-            out.append("    @staticmethod\n" + f"    def _v_{name}({', '.join(ps)}){raises}{ret}:\n"
-                       + (f"        return {call}" if ret else f"        {call}"))
+            ret = d["ret"]
+            body = []
+            if d["copies"]:
+                body += ["var _ss = shadow_stack()", "var _sp = _ss[].top"]
+                for pn, mt, a in d["copies"]:
+                    body.append(f"var {pn} = ss_alloc[{mt}](_ss, 1)")
+                    body.append(f"cpp_init_at({pn}, {a})")
+            call = f"this[]{path}._vptr.cast[{M}_vtable]()[].{name}.get()({', '.join(d['call_args'])})"
+            if d["copies"]:
+                if ret:
+                    body.append(f"var _r = {call}")
+                else:
+                    body.append(call)
+                for pn, mt, a in d["copies"]:
+                    body.append(f"cpp_destroy_at({pn})")
+                body.append("_ss[].top = _sp")
+                if ret:
+                    body.append("return _r")
+            else:
+                body.append(f"return {call}" if ret else call)
+            out.append("    @staticmethod\n" + f"    def _v_{name}({', '.join(d['disp_params'])}){d['raises']}{ret}:\n"
+                       + "\n".join("        " + l for l in body))
         if info.virtual_dtor_owner == info.key:
             out.append(f"    @staticmethod\n    def _v__delete(this: CPtr[Self]):\n"
                        f"        if this:\n"
@@ -1642,7 +1758,7 @@ class CppTranslator(D.Translator):
             inits.append(f"        self._base = {base.mojo_name}_vtable()")
         for name, m in info.vslots:
             try:
-                ftype = self.slot_sig(info.key, name)[3]
+                ftype = self.slot_sig(info.key, name)["ftype"]
             except Unsupported:
                 continue
             lines.append(f"    var {name}: CFn[{ftype}]")
@@ -1677,7 +1793,7 @@ class CppTranslator(D.Translator):
                 cur = prog.records.get(("struct", cur.bases[0])) if cur.bases else None
             for owner, name in info.all_slots:
                 try:
-                    ftype = self.slot_sig(owner, name)[3]
+                    ftype = self.slot_sig(owner, name)["ftype"]
                 except Unsupported:
                     continue
                 init.append(f"    _G[]._vt_{M}{depth[owner]}.{name} = CFn[{ftype}]({M}._vt_{mangle(owner)}_{name})")

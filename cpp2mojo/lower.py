@@ -125,7 +125,10 @@ class CppLowerer(L.FuncLowerer):
         if n is None:
             return None, None
         m = n.get("mangledName")
-        return self.prog.methods.get(m) or self.prog.funcs.get(m), n
+        fi = self.prog.methods.get(m) or self.prog.funcs.get(m)
+        if fi is not None and getattr(fi, "implicit", False) and getattr(fi, "kind", "") != "ctor":
+            return None, n  # implicit members (operator=, ...) are Mojo built-ins
+        return fi, n
 
     def rec_of(self, t):
         """CppRecordInfo for a (class) type, or None."""
@@ -199,6 +202,33 @@ class CppLowerer(L.FuncLowerer):
             if n.get("kind") == "VarDecl" and isinstance(T.parse(n["type"]["qualType"]), Ref):
                 self.slots.pop(n["id"], None)
                 self.addr_taken.discard(n["id"])
+        # locals passed to a virtual method's non-const reference parameter: the vtable slot
+        # gets a pointer to them, so they must not live in Mojo stack memory
+        for n in walk(body):
+            if n.get("kind") in ("CXXMemberCallExpr", "CXXOperatorCallExpr"):
+                inner = _inner(n)
+                if n.get("kind") == "CXXMemberCallExpr":
+                    me = strip_noops(inner[0]) if inner else {}
+                    did = me.get("referencedMemberDecl")
+                    args = inner[1:]
+                else:
+                    c = strip_noops(inner[0]) if inner else {}
+                    if c.get("kind") == "ImplicitCastExpr":
+                        c = strip_noops(_inner(c)[0])
+                    did = c.get("referencedDecl", {}).get("id")
+                    args = inner[2:]
+                mi, _ = self.method_for(did)
+                if mi is None or not getattr(mi, "vslot", None):
+                    continue
+                for pt, a in zip(self.func_params(mi), args):
+                    if isinstance(pt, Ref) and not pt.rvalue and not pt.to.const:
+                        b = self.base_decl(a)
+                        if b in local_ids and b not in {p["id"] for p in params if isinstance(T.parse(p["type"]["qualType"]), Ref)}:
+                            node = next((x for x in walk(body) if x.get("id") == b and x.get("kind") == "VarDecl"), None)
+                            if node is not None and isinstance(T.parse(node["type"]["qualType"]), Ref):
+                                continue
+                            self.addr_taken.add(b)
+                            self.slots[b] = "slot"
         # params mutated through C++ semantics (non-const method calls, binding to T&)
         pids = {p["id"]: p for p in params}
         for n in walk(body):
@@ -259,7 +289,7 @@ class CppLowerer(L.FuncLowerer):
         rec = self.rec_of(t)
         if rec is not None and (getattr(rec, "needs_dtor", False) or getattr(rec, "owns_heap", False)):
             self.scopes[-1].append((name, "slot" if slot else "value"))
-        elif self.env.is_std(t, "string") or self.env.is_std(t, "vector") or self.env.is_std(t, "unique_ptr"):
+        elif any(self.env.is_std(t, k) for k in ("string", "vector", "unique_ptr", "shared_ptr")):
             self.scopes[-1].append((name, "slot" if slot else "value"))
 
     def has_kills(self, depth=0):
@@ -438,6 +468,13 @@ class CppLowerer(L.FuncLowerer):
 
     def s_UsingDirectiveDecl(self, n):
         pass
+
+    def expr(self, n):
+        e = super().expr(n)
+        # C++ comparisons / logical operators are `bool`, not C's `int`
+        if e.is_bool and n.get("type", {}).get("qualType") == "bool":
+            e.ctype = T.Builtin("_Bool")
+        return e
 
     # ------------------------------------------------------------------ simple expressions
     def x_CXXBoolLiteralExpr(self, n):
@@ -646,6 +683,22 @@ class CppLowerer(L.FuncLowerer):
                 return E(f"addr_of({self.names[did]})", P_POST, ctype=t)
         return super().address_of(sub, t)
 
+    def x_ArraySubscriptExpr(self, n):
+        """Inline arrays inside objects are indexed with the tracked `Array.unsafe_get` (c2mojo's
+        `decay(arr)[i]` goes through an untracked pointer, and at -O3 Mojo 1.2 then drops the
+        stores that built a temporary object: `opadd(opadd(a, b), c)` reads garbage). Arrays of
+        length 1 keep c2mojo's decay: C code over-indexes those as flexible arrays."""
+        base, idx = _inner(n)
+        b = strip_noops(base)
+        if b.get("kind") == "ImplicitCastExpr" and b.get("castKind") == "ArrayToPointerDecay":
+            a = strip_noops(_inner(b)[0])
+            at = self.env.resolve(T.parse(a["type"]["qualType"]))
+            if a.get("kind") == "MemberExpr" and isinstance(at, T.Array) and (at.size or 0) > 1 and not self.is_fam(a):
+                av = self.expr(a)
+                ie = self.typed(self.val(self.expr(idx)), T.parse(idx["type"]["qualType"]))
+                return E(f"{av.par(P_POST)}.unsafe_get({ie.text})", P_POST, ctype=T.parse(n["type"]["qualType"]))
+        return super().x_ArraySubscriptExpr(n)
+
     # ------------------------------------------------------------------ this / members
     def this_lvalue(self) -> str:
         if self.lambda_rec is not None:
@@ -744,6 +797,10 @@ class CppLowerer(L.FuncLowerer):
             return e.text
         e = self.expr(a)
         tt = strip_ref(pt) if pt is not None else None
+        if tt is not None and self.env.is_std(tt, "shared_ptr"):
+            at = strip_ref(T.parse(a["type"]["qualType"]))
+            if self.env.is_std(at, "shared_ptr") and canon(at.name) != canon(tt.name):
+                return f"{e.par(P_POST)}.upcast[{self.mt(cparse(self.env.std_args(tt)[0]))}]()"
         if tt is not None and (self.env.is_integer(tt) or self.env.is_float(tt) or self.env.is_bool(tt)):
             e = self.typed(self.val(e), tt)
             if self.env.is_bool(tt) and not e.is_bool:
@@ -1136,11 +1193,9 @@ class CppLowerer(L.FuncLowerer):
                 fi, _ = self.method_for(rd.get("id"))
                 a0t = T.parse(args[0]["type"]["qualType"])
                 rec = self.rec_of(a0t)
-                if fi is None and (rec is not None or self.env.is_std(a0t)) and not (rec is not None and getattr(rec, "custom_assign", False)):
+                if fi is None and rec is not None and not self.env.is_std(a0t) and not getattr(rec, "custom_assign", False):
                     lv = self.expr(args[0])
                     rv = self.expr(args[1])
-                    if self.env.is_std(a0t) and self.env.is_std(T.parse(args[1]["type"]["qualType"])) is False:
-                        rv = self.std_convert(rv, args[1], a0t)
                     self.emit(f"{lv.text} = {rv.text}")
                     return
         if k in ("CXXMemberCallExpr", "CXXOperatorCallExpr", "CXXDeleteExpr", "CallExpr") and self.env.is_void(T.parse(n["type"]["qualType"])):
@@ -1521,6 +1576,11 @@ class CppLowerer(L.FuncLowerer):
             return E(f"{M}()", P_POST, ctype=t)
         a0 = args[0]
         a0t = T.parse(a0["type"]["qualType"])
+        if kind == "shared_ptr" and len(args) == 1 and self.env.is_std(a0t, "shared_ptr") and canon(strip_ref(a0t).name) != canon(strip_ref(t).name):
+            # shared_ptr<Derived> -> shared_ptr<Base>
+            core = _strip_temps(a0)
+            src = _inner(core)[1] if self.is_std_move(core) else a0
+            return E(f"{self.expr(src).par(P_POST)}.upcast[{self.mt(cparse(targs[0]))}]()", P_POST, ctype=t)
         if len(args) == 1 and self.env.is_std(a0t) and canon(strip_ref(a0t).name) == canon(strip_ref(t).name):
             core = _strip_temps(a0)
             if self.is_std_move(core):
@@ -1560,7 +1620,7 @@ class CppLowerer(L.FuncLowerer):
                 v = self.typed(self.val(self.expr(args[1])), el)
                 return E(f"{M}(Int({n_.text}), {v.text})", P_POST, ctype=t)
             raise Unsupported(f"std::vector constructor `{ctor_t}`")
-        if kind == "unique_ptr":
+        if kind in ("unique_ptr", "shared_ptr"):
             if self.env.is_pointer(a0t):
                 return E(f"{M}({self.expr(a0).text})", P_POST, ctype=t)
         if kind == "pair" and len(args) == 2:
@@ -1652,6 +1712,15 @@ class CppLowerer(L.FuncLowerer):
                 return E(f"{obj}.reset({v})", P_POST, ctype=rt)
             if mname == "operator bool":
                 return E(f"Bool({obj}.get())", P_POST, True, False, rt)
+        if kind == "shared_ptr":
+            if mname == "get" and not args:
+                return E(f"{obj}.get()", P_POST, ctype=rt)
+            if mname == "use_count" and not args:
+                return E(f"{obj}.use_count()", P_POST, ctype=rt)
+            if mname == "reset" and not args:
+                return E(f"{obj}.reset()", P_POST, ctype=rt)
+            if mname == "operator bool":
+                return E(f"Bool({obj}.get())", P_POST, True, False, rt)
         if kind == "ostream":
             if mname == "flush":
                 return E(f"cpp_flush({obj})", P_POST, ctype=rt)
@@ -1715,6 +1784,23 @@ class CppLowerer(L.FuncLowerer):
             if name == "operator+=" and k0 == "string":
                 return E(f"{obj}.append({self.str_arg(args[1])})", P_POST, ctype=rt)
             return self.std_method(ats[0], name, obj, args[1:], rt, n)
+        if k0 == "shared_ptr" and member:
+            obj = self.expr(a0).par(P_POST)
+            if name == "operator*":
+                return E(f"{obj}.get()[]", P_POST, ctype=rt)
+            if name == "operator->":
+                return E(f"{obj}.get()", P_POST, ctype=rt)
+            if name == "operator=":
+                a1t = ats[1]
+                src = args[1]
+                core = _strip_temps(src)
+                if self.is_std_move(core):
+                    src = _inner(core)[1]
+                    a1t = T.parse(src["type"]["qualType"])
+                v = self.expr(src).text
+                if self.env.is_std(a1t, "shared_ptr") and canon(strip_ref(a1t).name) != canon(strip_ref(ats[0]).name):
+                    v = f"{self.expr(src).par(P_POST)}.upcast[{self.mt(cparse(self.env.std_args(ats[0])[0]))}]()"
+                return E(f"cpp_assign({obj}, {v})", P_POST, ctype=rt)
         if k0 == "unique_ptr" and member:
             obj = self.expr(a0).par(P_POST)
             if name == "operator*":
@@ -1757,7 +1843,7 @@ class CppLowerer(L.FuncLowerer):
         if base == "std::swap" and len(args) == 2:
             return E(f"cpp_swap({self.expr(args[0]).text}, {self.expr(args[1]).text})", P_POST, ctype=rt)
         if base in ("std::move", "std::forward") and len(args) == 1:
-            if self.env.is_std(ats[0], "unique_ptr"):
+            if self.env.is_std(ats[0], "unique_ptr") and base == "std::move":
                 return E(f"{self.expr(args[0]).par(P_POST)}.take()", P_POST, ctype=rt)
             return self.expr(args[0])
         if base == "std::abs" and len(args) == 1:
@@ -1786,7 +1872,7 @@ class CppLowerer(L.FuncLowerer):
             pa = self.env.std_args(rt)
             M = self.mt(rt)
             return E(f"{M}({tv(0, cparse(pa[0]))}, {tv(1, cparse(pa[1]))})", P_POST, ctype=rt)
-        if base == "std::make_unique":
+        if base in ("std::make_unique", "std::make_shared"):
             el = cparse(self.env.std_args(rt)[0])
             rec = self.rec_of(el)
             M = self.mt(rt)

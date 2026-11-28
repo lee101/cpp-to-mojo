@@ -282,6 +282,8 @@ def std_kind(name: str):
         return "pair", args
     if base == "std::unique_ptr" and args:
         return "unique_ptr", args[:1]
+    if base == "std::shared_ptr" and args:
+        return "shared_ptr", args[:1]
     if base in ("std::__wrap_iter",) and args:
         return "iter", args[:1]
     if base == "std::initializer_list" and args:
@@ -328,6 +330,8 @@ class CppTypeEnv(T.TypeEnv):
             return f"CppPair[{self.mojo(parse(args[0]))}, {self.mojo(parse(args[1]))}]"
         if kind == "unique_ptr":
             return f"CppUniquePtr[{self.mojo(parse(args[0]))}]"
+        if kind == "shared_ptr":
+            return f"CppSharedPtr[{self.mojo(parse(args[0]))}]"
         raise Unsupported(f"std library type `{name}`")
 
     def mojo(self, t, *, alias_ok: bool = True) -> str:
