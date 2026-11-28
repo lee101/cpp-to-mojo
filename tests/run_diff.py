@@ -50,7 +50,9 @@ def check_case(src, work, verbose=False, opt=None):
     os.makedirs(d, exist_ok=True)
     srcs = sources(src)
     exe_c = os.path.join(d, "c.out")
-    rc, out, err = run([CXX, "-std=c++17", "-O1", "-ffp-contract=off", "-w", "-o", exe_c] + srcs + ["-lm"])
+    # clang's default floating-point contraction (FMA within expressions) is what Mojo's
+    # optimiser also does; see README "Floating point".
+    rc, out, err = run([CXX, "-std=c++17", "-O1", "-w", "-o", exe_c] + srcs + ["-lm"])
     if rc:
         return name, "CXX-BUILD", err[-800:], None
     rc_c, out_c, _ = run([exe_c])

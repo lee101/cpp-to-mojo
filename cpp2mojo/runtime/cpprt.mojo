@@ -676,12 +676,12 @@ struct CppUniquePtr[T: Deinitable](Movable):
 
 
 @always_inline
-def cpp_min[T: Comparable & ImplicitlyCopyable](a: T, b: T) -> T:
+def cpp_min[T: Comparable & ImplicitlyCopyable & Deinitable](a: T, b: T) -> T:
     return b if b < a else a
 
 
 @always_inline
-def cpp_max[T: Comparable & ImplicitlyCopyable](a: T, b: T) -> T:
+def cpp_max[T: Comparable & ImplicitlyCopyable & Deinitable](a: T, b: T) -> T:
     return b if a < b else a
 
 
@@ -742,7 +742,7 @@ def cpp_reverse[T: Movable](first: CPtr[T], last: CPtr[T]):
         b -= 1
 
 
-def cpp_fill[T: ImplicitlyCopyable](first: CPtr[T], last: CPtr[T], v: T):
+def cpp_fill[T: ImplicitlyCopyable & Deinitable](first: CPtr[T], last: CPtr[T], v: T):
     var p = first
     while p < last:
         p[] = v

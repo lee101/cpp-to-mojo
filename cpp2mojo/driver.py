@@ -225,15 +225,27 @@ class CppTranslator(D.Translator):
         for c in _inner(n):
             if c.get("kind") in ("NamespaceDecl", "LinkageSpecDecl"):
                 self.collect_system_decls(c)
+            elif c.get("kind") in ("TypedefDecl", "TypeAliasDecl") and c.get("_qname", "").count("::") <= 1:
+                # std::size_t, std::uint8_t, ... (std:: class members / templates are not needed)
+                self.collect_cpp_typedef(c)
 
     def collect_cpp_typedef(self, n):
         q = n.get("_qname") or n.get("name")
         if not q:
             return
         under = CT.parse(n["type"]["qualType"])
+        if isinstance(under, T.Named) and canon(under.name) in (canon(q), n.get("name")):
+            # the pre-pass qualified the typedef's own spelling to itself: use the aliased type node
+            for c in _inner(n):
+                t = c.get("type", {})
+                if t.get("qualType") and canon(t["qualType"]) not in (canon(q), n.get("name")):
+                    under = CT.parse(t.get("desugaredQualType") or t["qualType"])
+                    break
+            else:
+                return
+        if isinstance(under, T.Named) and canon(under.name) == canon(q):
+            return
         self.prog.env.typedefs.setdefault(canon(q), under)
-        if q != n.get("name"):
-            pass
 
     def collect_cpp_enum(self, n):
         prog = self.prog
@@ -364,7 +376,15 @@ class CppTranslator(D.Translator):
                         self.collect_func(s, tu)
         if lambda_node is not None:
             self.setup_lambda(info, lambda_node)
-        # lambdas inside inline method bodies are collected when the bodies are walked
+        if not info.is_lambda:
+            calls = [m for m in info.methods if m.name == "operator()" and not m.implicit]
+            if len(calls) == 1:
+                ft = prog.env.resolve(calls[0].ctype)
+                if isinstance(ft, T.Func) and len(ft.params) == 2 and prog.env.is_bool(ft.ret):
+                    a, b = strip_ref(ft.params[0]), strip_ref(ft.params[1])
+                    if canon(str(a)) == canon(str(b)):
+                        info.sortable = True
+                        info.sort_elem = a
         return info
 
     def unique_record_name(self, key):
@@ -449,12 +469,17 @@ class CppTranslator(D.Translator):
         prog.funcs[m] = mi
         prog.modules.setdefault(module, []).append(mi)
         prog.func_decls.setdefault(name, n)
-        for x in walk(n):
-            if x.get("kind") == "VarDecl" and x.get("storageClass") == "static":
-                fld = self.unique_global_field(f"{mangle(q)}_{x.get('name')}")
-                g = GlobalInfo(x["name"], fld, x, CT.parse(x["type"]["qualType"]), f, module, True, func_static_of=q)
-                prog.globals[("static", x["id"])] = g
-                prog.global_by_id[x["id"]] = g
+
+    def collect_static_locals(self):
+        prog = self.prog
+        for fi in list(prog.funcs.values()) + list(prog.methods.values()):
+            q = fi.qname or fi.name
+            for x in walk(fi.node):
+                if x.get("kind") == "VarDecl" and x.get("storageClass") == "static" and ("static", x["id"]) not in prog.globals:
+                    fld = self.unique_global_field(f"{mangle(q)}_{x.get('name')}")
+                    g = GlobalInfo(x["name"], fld, x, CT.parse(x["type"]["qualType"]), fi.file, fi.module, True, func_static_of=q)
+                    prog.globals[("static", x["id"])] = g
+                    prog.global_by_id[x["id"]] = g
 
     def collect_global(self, n, tu, member_of=None):
         prog = self.prog
@@ -597,6 +622,7 @@ class CppTranslator(D.Translator):
     # ------------------------------------------------------------------ program-wide analysis
     def finish_collection(self):
         self.collect_lambdas()
+        self.collect_static_locals()
         super().finish_collection()
         prog = self.prog
         cpp_recs = [r for r in prog.records.values() if isinstance(r, CppRecordInfo)]
@@ -1158,9 +1184,12 @@ class CppTranslator(D.Translator):
                     fl.emit(f"self.{f.mojo_name} = {copy_from}.{f.mojo_name}{cp}")
                 continue
             ft = f.ctype
-            if isinstance(ft, Ref):
-                raise Unsupported("reference data member")
             init = inits.get(f.decl_id) if f.decl_id in inits else inits.get(f.name)
+            if isinstance(ft, Ref):
+                if init is None:
+                    raise Unsupported("reference data member without initialiser")
+                fl.emit(f"self.{f.mojo_name} = addr_of({fl.expr(init).text})")
+                continue
             if init is None and f.default_init is not None:
                 init = f.default_init
             if init is not None:
@@ -1385,11 +1414,12 @@ class CppTranslator(D.Translator):
             fields.append(("_vptr", "CPtr[NoneType]", "CPtr[NoneType]()"))
         fl0 = CppLowerer(self.prog, "_types", self.src)
         for f in info.fields:
-            if isinstance(f.ctype, Ref):
-                rec.status = "stubbed"
-                rec.reasons = ["reference data member"]
-                return f"# TODO(cpp-to-mojo): class {info.key}: reference data member\nstruct {M}(Movable):\n    var _opaque: UInt8\n    def __init__(out self, *, _zero: NoneType):\n        self._opaque = 0", rec
             try:
+                if isinstance(f.ctype, Ref):
+                    # reference data member: a (non-null in practice) pointer to the referent
+                    pt = T.Pointer(f.ctype.to)
+                    fields.append((f.mojo_name, env.mojo(pt), f"{env.mojo(pt)}()"))
+                    continue
                 fields.append((f.mojo_name, env.mojo(f.ctype), fl0.zero_of(f.ctype)))
             except Unsupported as u:
                 rec.status = "stubbed"
@@ -1447,7 +1477,7 @@ class CppTranslator(D.Translator):
         if user_copy is None and info.copyable:
             synth.append(self.synth_init(info, "    def __init__(out self, *, copy: Self):", copy=True))
         if info.aggregate and info.fields and not info.bases and not info.is_lambda or info.is_lambda and info.fields:
-            args = ", ".join(f"{f.mojo_name}: {env.mojo(f.ctype)}" for f in info.fields)
+            args = ", ".join(f"{f.mojo_name}: {env.mojo(T.Pointer(f.ctype.to) if isinstance(f.ctype, Ref) else f.ctype)}" for f in info.fields)
             body = [f"    def __init__(out self, {args}):"]
             for f in info.fields:
                 cp = ".copy()" if env.is_array(f.ctype) else ""
@@ -1461,7 +1491,7 @@ class CppTranslator(D.Translator):
             synth.append("\n".join(("    " + l) if l else l for l in t.splitlines()))
         if info.polymorphic and len(info.bases) <= 1:
             synth += self.vtable_members(info)
-        if info.is_lambda and info.sortable:
+        if info.sortable:
             synth.append(self.lambda_sort(info))
         for s in synth:
             lines.append("")
@@ -1659,7 +1689,7 @@ class CppTranslator(D.Translator):
     def lambda_sort(self, info) -> str:
         el = self.prog.env.mojo(info.sort_elem)
         return f"""    @staticmethod
-    def _sort(first: CPtr[{el}], last: CPtr[{el}], cmp: Self):
+    def _sort(first: CPtr[{el}], last: CPtr[{el}], var cmp: Self):
         \"\"\"std::sort with this lambda as the comparator (stable merge sort; equal elements keep their order).\"\"\"
         var n = last - first
         if n < 2:

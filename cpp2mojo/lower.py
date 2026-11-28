@@ -35,7 +35,7 @@ NATURAL_BINARY = {"__add__": "+", "__sub__": "-", "__mul__": "*", "__truediv__":
                   "__eq__": "==", "__ne__": "!=", "__lt__": "<", "__le__": "<=", "__gt__": ">", "__ge__": ">=",
                   "__lshift__": "<<", "__rshift__": ">>", "__and__": "&", "__or__": "|", "__xor__": "^"}
 
-STD_MATH = {"sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log10", "log2", "pow",
+STD_MATH = {"llround", "llrint", "lrint", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log10", "log2", "pow",
             "floor", "ceil", "fabs", "fmod", "round", "trunc", "hypot", "cbrt", "exp2", "fmin", "fmax", "sinh",
             "cosh", "tanh", "copysign", "lround"}
 
@@ -723,6 +723,8 @@ class CppLowerer(L.FuncLowerer):
         if fld is not None and fld.bitfield is not None:
             raise Unsupported("bit-field access")
         acc = f"{fname}()" if (info is not None and (info.kind == "union" or fld is not None and fld.flexible)) else fname
+        if fld is not None and isinstance(fld.ctype, Ref):
+            acc += "[]"  # reference data member: stored as a pointer
         if n.get("isArrow"):
             return E(f"{self.deref_lvalue(base)}.{acc}", P_POST, ctype=t)
         be = self.expr(base)
@@ -794,7 +796,7 @@ class CppLowerer(L.FuncLowerer):
         return E(f"{self.callable_ref(fi)}({', '.join(argt)})", P_POST, ctype=rt)
 
     def math_call(self, name, args, rt):
-        if self.env.is_float(rt) and self.mt(rt) == "Float32" and name not in ("lround",):
+        if self.env.is_float(rt) and self.mt(rt) == "Float32" and name not in ("lround", "llround", "lrint", "llrint"):
             cname = name + "f"
         else:
             cname = name
@@ -805,7 +807,7 @@ class CppLowerer(L.FuncLowerer):
             at = self.mt(T.parse(a["type"]["qualType"]))
             argt.append(e.text if at == want else f"{want}({e.text})")
         ret = "Float32" if cname.endswith("f") else "Float64"
-        if name == "lround":
+        if name in ("lround", "llround", "lrint", "llrint"):
             ret = "Int64"
         call = f'external_call["{cname}", {ret}]({", ".join(argt)})'
         self.imports.add(("std.ffi", "external_call"))
@@ -991,6 +993,16 @@ class CppLowerer(L.FuncLowerer):
         argt = self.arg_list(params, args)
         return E(f"{M}({', '.join(argt)})", P_POST, ctype=t)
 
+    def is_std_tie(self, n) -> bool:
+        c = _strip_temps(n)
+        if c.get("kind") != "CallExpr":
+            return False
+        f = strip_noops(_inner(c)[0])
+        if f.get("kind") == "ImplicitCastExpr":
+            f = strip_noops(_inner(f)[0])
+        node = self.node_of(f.get("referencedDecl", {}).get("id")) if f.get("kind") == "DeclRefExpr" else None
+        return (node or {}).get("_qname", "").startswith("std::tie")
+
     def is_std_move(self, n) -> bool:
         if n.get("kind") != "CallExpr":
             return False
@@ -1023,7 +1035,9 @@ class CppLowerer(L.FuncLowerer):
             items = L.init_items(n)
             vals = []
             for i, f in enumerate(rec.fields):
-                if i < len(items):
+                if i < len(items) and isinstance(f.ctype, Ref):
+                    vals.append(f"addr_of({self.expr(items[i]).text})")
+                elif i < len(items):
                     vals.append(self.init_value(items[i], f.ctype).text)
                 elif f.default_init is not None:
                     vals.append(self.init_value(f.default_init, f.ctype).text)
@@ -1108,6 +1122,16 @@ class CppLowerer(L.FuncLowerer):
                 callee = strip_noops(_inner(callee)[0])
             rd = callee.get("referencedDecl", {}) if callee.get("kind") == "DeclRefExpr" else {}
             args = _inner(n)[1:]
+            if rd.get("name") == "operator=" and len(args) == 2 and self.is_std_tie(args[0]):
+                tie = _strip_temps(args[0])
+                targets = [self.expr(a).text for a in _inner(tie)[1:]]
+                tmp = self.tmp("tie")
+                self.emit(f"var {tmp} = {self.expr(args[1]).text}")
+                if len(targets) != 2:
+                    raise Unsupported("std::tie of more than two values")
+                self.emit(f"{targets[0]} = {tmp}.first")
+                self.emit(f"{targets[1]} = {tmp}.second")
+                return
             if rd.get("name") == "operator=" and len(args) == 2:
                 fi, _ = self.method_for(rd.get("id"))
                 a0t = T.parse(args[0]["type"]["qualType"])
@@ -1219,6 +1243,33 @@ class CppLowerer(L.FuncLowerer):
         self.ind -= 1
         self.loops.pop()
         self.emit_post(ctx)
+
+    def s_WhileStmt(self, n):
+        cond, body = _inner(n)[-2], _inner(n)[-1]
+        c = strip_noops(cond)
+        if c.get("kind") == "BinaryOperator" and c.get("opcode") == ",":
+            # `while (a = f(), cond(a))`: evaluate the side effects at the top of every iteration
+            parts = []
+            x = c
+            while x.get("kind") == "BinaryOperator" and x.get("opcode") == ",":
+                parts.insert(0, _inner(x)[1])
+                x = strip_noops(_inner(x)[0])
+            parts.insert(0, x)
+            self.emit("while True:")
+            ctx = LoopCtx("loop")
+            self.loops.append(ctx)
+            self.ind += 1
+            for p in parts[:-1]:
+                self.expr_stmt(p)
+            self.emit(f"if not ({self.cond(self.expr(parts[-1]))}):")
+            self.emit("    break")
+            start = len(self.lines)
+            self.block(body)
+            self.ind -= 1
+            self.loops.pop()
+            self.emit_post(ctx)
+            return
+        return super().s_WhileStmt(n)
 
     # ------------------------------------------------------------------ lambdas
     def x_LambdaExpr(self, n):
@@ -1691,9 +1742,11 @@ class CppLowerer(L.FuncLowerer):
         raise Unsupported(f"std library operator `{name}`")
 
     def std_call(self, q, args, rt, n) -> E:
-        q = canon(q)
+        q = canon(q).replace("std::__math::", "std::")
         ats = [T.parse(a["type"]["qualType"]) for a in args]
         base = q.split("<")[0]
+        if base == "std::numeric_limits" and not args:
+            return self.numeric_limit(q.rsplit("::", 1)[-1], strip_ref(rt))
 
         def tv(i, t=None):
             return self.typed(self.val(self.expr(args[i])), t or rt).text
@@ -1718,7 +1771,7 @@ class CppLowerer(L.FuncLowerer):
         if base == "std::sort" and len(args) == 3:
             at = T.parse(args[2]["type"]["qualType"])
             rec = self.rec_of(at)
-            if rec is not None and rec.is_lambda and rec.sortable:
+            if rec is not None and rec.sortable:
                 return E(f"{self.rec_mojo(rec)}._sort({self.expr(args[0]).text}, {self.expr(args[1]).text}, {self.expr(args[2]).text})", P_POST, ctype=rt)
             raise Unsupported("std::sort with a comparator that is not a two-argument lambda")
         if base == "std::reverse" and len(args) == 2:
@@ -1767,6 +1820,30 @@ class CppLowerer(L.FuncLowerer):
                     "std::strcpy", "std::strncmp", "std::abort", "std::malloc", "std::free", "std::fflush"):
             return self.extern_call(name, args, rt)
         raise Unsupported(f"std library function `{q}`")
+
+    def numeric_limit(self, what, t) -> E:
+        mt = self.mt(t)
+        isf = self.env.is_float(t)
+        if what == "max":
+            v = f"{mt}.MAX_FINITE" if isf else f"{mt}.MAX"
+        elif what == "lowest":
+            v = f"{mt}.MIN_FINITE" if isf else f"{mt}.MIN"
+        elif what == "min":
+            v = ({"Float64": "Float64(2.2250738585072014e-308)", "Float32": "Float32(1.17549435e-38)"}.get(mt)
+                 if isf else f"{mt}.MIN")
+        elif what == "epsilon" and isf:
+            v = {"Float64": "Float64(2.220446049250313e-16)", "Float32": "Float32(1.1920929e-07)"}.get(mt)
+        elif what == "infinity" and isf:
+            self.imports.add(("std.utils.numerics", "inf"))
+            v = f"inf[DType.{'float64' if mt == 'Float64' else 'float32'}]()"
+        elif what in ("quiet_NaN", "signaling_NaN") and isf:
+            self.imports.add(("std.utils.numerics", "nan"))
+            v = f"nan[DType.{'float64' if mt == 'Float64' else 'float32'}]()"
+        else:
+            v = None
+        if v is None:
+            raise Unsupported(f"std::numeric_limits<...>::{what}")
+        return E(v, P_POST, ctype=t)
 
     def callable_value(self, a) -> str:
         """A callable argument (lambda object / function) for std algorithms."""

@@ -341,8 +341,8 @@ class CppTypeEnv(T.TypeEnv):
                 if t.name in ("std::nullptr_t", "nullptr_t"):
                     return "CPtr[NoneType]"
                 return super().mojo(t, alias_ok=alias_ok)
-            if isinstance(r, T.Record):
-                return self.mojo(r, alias_ok=alias_ok)
+            if isinstance(r, T.Named) and canon(r.name) == canon(t.name):
+                raise Unsupported(f"type `{t.name}` (typedef cycle)")
             return self.mojo(r, alias_ok=alias_ok)
         if isinstance(t, T.Unknown):
             raise Unsupported(f"type `{t.text}`")
