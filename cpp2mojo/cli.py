@@ -17,6 +17,7 @@ def main(argv=None):
     ap.add_argument("-D", dest="defines", action="append", default=[], help="preprocessor define")
     ap.add_argument("--std", default=None, help="C++ standard (default c++17)")
     ap.add_argument("--exclude", action="append", default=[], help="glob of files to skip")
+    ap.add_argument("--patches", help="directory of accepted agent patches to re-apply (patches/<project>)")
     args = ap.parse_args(argv)
     files = []
     for inp in args.inputs:
@@ -31,6 +32,10 @@ def main(argv=None):
         return 2
     tr = translate(files, args.out, root=args.root, pkg=args.pkg, include_dirs=args.includes,
                    defines=args.defines, std=args.std)
+    if args.patches:
+        from .patches import apply_patch_dir
+        for msg in apply_patch_dir(args.patches, args.out):
+            print("  !", msg, file=sys.stderr)
     s = tr.summary
     t = s["totals"]
     print(f"{s['package']}: {sum(t.values())} items, translated {t.get('translated', 0)}, partial {t.get('partial', 0)}, "

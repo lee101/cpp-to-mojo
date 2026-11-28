@@ -1,0 +1,24 @@
+--- a/t11_unsupported/t11_unsupported.mojo
++++ b/t11_unsupported/t11_unsupported.mojo
+@@ -8,7 +8,6 @@
+ from t11_unsupported._types import *
+ 
+ 
+-# TODO(cpp-to-mojo): stubbed `count_words`: std library type `std::map<std::string,int>`
+ # --- original C++ ---
+ # int count_words(const char* s) {                           // std::map -> stub
+ #     std::map<std::string, int> m;
+@@ -16,7 +15,12 @@
+ #     return (int)m.size();
+ # }
+ def count_words(s: CPtr[Int8]) -> Int32:
+-    return todo_val[Int32]("count_words: std library type `std::map<std::string,int>`")
++    # std::map<std::string, int> -> Dict keyed by the string's contents
++    # (only size() is observed, so ordering does not matter).
++    var m = Dict[String, Int32]()
++    var key = String(CppString(s))
++    m[key] = m.get(key, Int32(0)) + 1  # m[s]++ (value-initialised to 0)
++    return Int32(len(m))
+ 
+ 
+ # TODO(cpp-to-mojo): stubbed `down`: dynamic_cast
