@@ -1,0 +1,22 @@
+[project]
+name = "cpp2mojo"
+version = "0.1.0"
+description = "AST-based C++ to Mojo translator built on c-to-mojo (clang JSON AST in, Mojo package out)"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+readme = "README.md"
+# The C core. Either `git submodule update --init` (third_party/c-to-mojo, found automatically)
+# or install it: pip install "c2mojo @ git+https://github.com/lee101/c-to-mojo"
+dependencies = []
+
+[project.optional-dependencies]
+core = ["c2mojo @ git+https://github.com/lee101/c-to-mojo"]
+
+[project.scripts]
+cpp2mojo = "cpp2mojo.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cpp2mojo*"]
+
+[tool.setuptools.package-data]
+cpp2mojo = ["runtime/*.mojo"]
