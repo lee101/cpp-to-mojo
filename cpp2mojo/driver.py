@@ -652,6 +652,8 @@ class CppTranslator(D.Translator):
             self.layout_vtable(r)
         for r in order:
             self.dtor_needs(r)
+        for r in order:
+            r.stub_reason = "; ".join(self.record_problems(r)) or None
         # classes whose methods leak `this` (pass / store it) or are polymorphic live in heap memory
         for r in order:
             for m in r.methods:
@@ -1449,20 +1451,13 @@ class CppTranslator(D.Translator):
                          info.line or 0, "translated")
         M = info.mojo_name
         lines = []
-        problems = []
         if info.kind == "union":
             return super().emit_record(info)
-        if len(info.bases) > 1:
-            problems.append("multiple inheritance")
-        if "virtual inheritance" in info.notes:
-            problems.append("virtual inheritance")
-        if any(f.bitfield is not None for f in info.fields):
-            problems.append("bit-fields")
-        if info.lambda_unsupported:
-            problems.append(info.lambda_unsupported)
+        problems = self.record_problems(info)
         if problems:
             rec.status = "stubbed"
             rec.reasons = problems
+            self.stub_methods(info, f"class stubbed: {'; '.join(problems)}")
             return (f"# TODO(cpp-to-mojo): class {info.key}: {'; '.join(problems)}\nstruct {M}(ImplicitlyCopyable, Movable):\n"
                     f"    var _opaque: UInt8\n    def __init__(out self):\n        self._opaque = 0\n"
                     f"    def __init__(out self, *, _zero: NoneType):\n        self._opaque = 0"), rec
@@ -1572,6 +1567,32 @@ class CppTranslator(D.Translator):
             lines.append("")
             lines.append(self.vtable_struct(info))
         return "\n".join(lines), rec
+
+    def record_problems(self, info) -> list:
+        problems = []
+        if len(info.bases) > 1:
+            problems.append("multiple inheritance")
+        if "virtual inheritance" in info.notes:
+            problems.append("virtual inheritance")
+        if any(f.bitfield is not None for f in info.fields):
+            problems.append("bit-fields")
+        if info.lambda_unsupported:
+            problems.append(info.lambda_unsupported)
+        for b in info.bases:
+            br = self.prog.records.get(("struct", b))
+            if br is None:
+                problems.append(f"base class `{b}` not translated")
+            elif isinstance(br, CppRecordInfo) and self.record_problems(br):
+                problems.append(f"base class `{b}` stubbed")
+        return problems
+
+    def stub_methods(self, info, reason):
+        """Methods of a class that could not be emitted are counted as stubbed items."""
+        for mi in info.methods:
+            if mi.implicit or not self.has_body(mi.node) or getattr(mi, "skip_emit", False):
+                continue
+            self.prog.items.append(ItemRecord("method", mi.qname or mi.name, os.path.relpath(mi.file, self.root),
+                                              mi.line or 0, "stubbed", [reason]))
 
     def synth_init(self, info, header, copy) -> str:
         self.prog.cur_ctx = {"record": info, "tu": info.tu}

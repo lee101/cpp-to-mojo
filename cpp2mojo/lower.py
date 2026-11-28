@@ -131,10 +131,14 @@ class CppLowerer(L.FuncLowerer):
         return fi, n
 
     def rec_of(self, t):
-        """CppRecordInfo for a (class) type, or None."""
+        """CppRecordInfo for a (class) type, or None. Using a class that could not be
+        translated makes the using function a stub too (honesty contract)."""
         r = self.env.resolve(strip_ref(t)) if t is not None else None
         if isinstance(r, T.Record):
-            return self.prog.records.get((r.kind, r.name))
+            rec = self.prog.records.get((r.kind, r.name))
+            if rec is not None and getattr(rec, "stub_reason", None) and rec is not self.record:
+                raise Unsupported(f"uses stubbed class `{rec.key}` ({rec.stub_reason})")
+            return rec
         return None
 
     def rec_mojo(self, rec):
