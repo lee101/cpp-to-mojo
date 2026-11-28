@@ -65,21 +65,25 @@ class CppRecordInfo(RecordInfo):
     virtual_dtor_owner: Optional[str] = None
     user_dtor: Optional[MethodInfo] = None
     needs_dtor: bool = False
+    owns_heap: bool = False
     needs_heap: bool = False
     custom_assign: bool = False
     leaks_this: bool = False
     is_lambda: bool = False
     captures: list = field(default_factory=list)  # (field name, byref, outer decl id, captured CType)
     capture_of: dict = field(default_factory=dict)  # outer decl id -> (field name, byref)
+    init_capture_exprs: dict = field(default_factory=dict)  # capture index -> init expression
     captures_this: bool = False
     lambda_unsupported: Optional[str] = None
     sortable: bool = False
     sort_elem: Optional[T.CType] = None
 
     def ctor_kind(self, ctor_t: str) -> str:
-        m = re.match(r"^void\((const )?([^,]*?)(&&|&)\)$", ctor_key(ctor_t))
-        if m and canon(m.group(2)) == canon(self.key):
-            return "move" if m.group(3) == "&&" else "copy"
+        ft = CT.parse(ctor_key(ctor_t))
+        if isinstance(ft, T.Func) and len(ft.params) == 1 and isinstance(ft.params[0], Ref):
+            p = ft.params[0].to
+            if isinstance(p, T.Named) and canon(p.name) == canon(self.key):
+                return "move" if ft.params[0].rvalue else "copy"
         return "user"
 
     def ctor_for_args(self, arg_types):
@@ -306,7 +310,7 @@ class CppTranslator(D.Translator):
             if b.get("isVirtual"):
                 info.notes.append("virtual inheritance")
             info.bases.append(bq)
-        mojo_name = self.unique_record_name(key)
+        mojo_name = self.unique_record_name("Lambda_" + key[5:] if lambda_node is not None and key.startswith("anon_") else key)
         info.mojo_name = mojo_name
         prog.env.record_names[(kind, key)] = mojo_name
         prog.env.typedefs[key] = T.Record(kind, key)
@@ -504,6 +508,39 @@ class CppTranslator(D.Translator):
         if len(fields) != len(caps):
             info.lambda_unsupported = "lambda with init-captures / packs"
         used = set()
+        # names of init-captures, from the capture list text
+        init_names = {}
+        txt = self.src.snippet(lam, info.file) if info.file else ""
+        if txt.startswith("["):
+            depth, cur, items = 0, "", []
+            for ch in txt[1:]:
+                if ch in "([{<":
+                    depth += 1
+                elif ch in ")]}>":
+                    if depth == 0:
+                        items.append(cur)
+                        break
+                    depth -= 1
+                if ch == "," and depth == 0:
+                    items.append(cur)
+                    cur = ""
+                else:
+                    cur += ch
+            items = [i.strip() for i in items if i.strip() and i.strip() not in ("=", "&")]
+            for i, it in enumerate(items):
+                m = re.match(r"^&?\s*([A-Za-z_]\w*)\s*[=({]", it)
+                if m:
+                    init_names[i] = m.group(1)
+        body_refs = {}
+        declared = {x.get("id") for x in walk(_inner(lam)[-1]) if x.get("kind") == "VarDecl"}
+        for m in _inner(rec_node):
+            if m.get("kind") == "CXXMethodDecl":
+                declared |= {p.get("id") for p in _inner(m) if p.get("kind") == "ParmVarDecl"}
+        for x in walk(_inner(lam)[-1]):
+            if x.get("kind") == "DeclRefExpr" and x.get("referencedDecl", {}).get("kind") == "VarDecl":
+                rd = x.get("referencedDecl", {})
+                if rd.get("id") not in declared:
+                    body_refs.setdefault(rd.get("name"), rd.get("id"))
         for fdecl, ce in zip(fields, caps):
             ft = CT.parse(fdecl["type"]["qualType"])
             core = _strip_temps(ce)
@@ -515,8 +552,24 @@ class CppTranslator(D.Translator):
                 info.captures.append(("_this", False, None, rt))
                 info.fields.append(FieldInfo("_this", "_this", rt, None, fdecl["id"]))
                 continue
-            if core.get("kind") != "DeclRefExpr":
-                info.lambda_unsupported = "lambda capture of an expression"
+            if core.get("kind") != "DeclRefExpr" or init_names.get(len(info.captures)):
+                # C++14 init-capture `[n = expr]`: the body refers to a hidden VarDecl `n`
+                nm0 = init_names.get(len(info.captures))
+                if not nm0:
+                    info.lambda_unsupported = "lambda capture of an expression"
+                    continue
+                vid = body_refs.get(nm0)
+                if vid is None:
+                    info.lambda_unsupported = "lambda init-capture not found in the body"
+                    continue
+                nm = ident(nm0)
+                used.add(nm)
+                byref = isinstance(ft, Ref)
+                ct = strip_ref(ft)
+                info.captures.append((nm, byref, vid, ct))
+                info.capture_of[vid] = (nm, byref)
+                info.init_capture_exprs[len(info.captures) - 1] = ce
+                info.fields.append(FieldInfo(nm, nm, T.Pointer(ct) if byref else ct, None, fdecl["id"]))
                 continue
             rd = core.get("referencedDecl", {})
             nm = ident(rd.get("name") or "cap")
@@ -763,6 +816,15 @@ class CppTranslator(D.Translator):
             fr = self.rec_of(f.ctype)
             need |= bool(fr is not None and getattr(fr, "needs_dtor", False))
         r.needs_dtor = need
+        heap = False
+        for f in r.fields:
+            fr = self.rec_of(f.ctype)
+            heap |= bool(fr is not None and (getattr(fr, "owns_heap", False) or getattr(fr, "needs_dtor", False)))
+            heap |= any(self.prog.env.is_std(f.ctype, k) for k in ("string", "vector", "unique_ptr"))
+        for b in r.bases:
+            br = prog.records.get(("struct", b))
+            heap |= bool(br is not None and getattr(br, "owns_heap", False))
+        r.owns_heap = heap
         user_copy = any(c.kind == "ctor" and not c.implicit and r.ctor_kind(t) == "copy" for t, c in r.ctor_by_type.items())
         r.custom_assign = (need or user_copy) and not r.is_lambda
         for f in r.fields:
@@ -912,6 +974,7 @@ class CppTranslator(D.Translator):
             ret = f" -> {env.mojo(rt.to)}"
         elif isinstance(rt, Ref):
             origin = self.ref_origin(fi, fl)
+            fi.ref_origin = origin
             ret = f" -> ref[{origin}] {env.mojo(rt.to)}"
         elif isinstance(ft, T.Func) and not env.is_void(rt):
             ret = f" -> {env.mojo(rt)}"
@@ -970,7 +1033,11 @@ class CppTranslator(D.Translator):
             if k == "DeclRefExpr":
                 rd = e.get("referencedDecl", {})
                 if rd.get("id") in params and isinstance(CT.parse(rd.get("type", {}).get("qualType", "int")), Ref):
-                    roots.add(fl.names.get(rd["id"]) or ident(rd.get("name")))
+                    pt = CT.parse(rd.get("type", {}).get("qualType", "int")).to
+                    if self.rec_of(pt) is None and not self.prog.env.is_std(pt):
+                        roots.add("MutUntrackedOrigin")  # register-passable referents have no origin
+                    else:
+                        roots.add(fl.names.get(rd["id"]) or ident(rd.get("name")))
                     return
                 if rd.get("kind") == "VarDecl" and rd.get("id") in self.prog.global_by_id:
                     roots.add("MutUntrackedOrigin")
@@ -1003,6 +1070,8 @@ class CppTranslator(D.Translator):
             return ", ".join(f"self.{f}" for f in sorted(fields))
         if len(roots) == 1:
             return next(iter(roots))
+        if "MutUntrackedOrigin" not in roots and "self" not in roots:
+            return ", ".join(sorted(roots))  # several reference parameters: a union origin
         raise Unsupported("reference return with mixed origins")
 
     def _self_fields(self, e, out) -> bool:
@@ -1077,6 +1146,8 @@ class CppTranslator(D.Translator):
                 fl.emit(f"self._base = {br.mojo_name}()" if br.has_default_ctor else f"self._base = {br.mojo_name}(_zero=None)")
         if rec.polymorphic and rec.vroot == rec.key:
             fl.emit("self._vptr = CPtr[NoneType]()")
+        if not rec.fields and not rec.bases and not (rec.polymorphic and rec.vroot == rec.key):
+            fl.emit("self._empty = 0")
         for f in rec.fields:
             if copy_from is not None:
                 cp = ".copy()" if env.is_array(f.ctype) else ""

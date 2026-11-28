@@ -196,10 +196,32 @@ class CppParser(T._Parser):
 _cache: dict = {}
 
 
+def _trailing_return(s: str) -> str:
+    """`auto (int, int) const -> int` -> `int (int, int) const`."""
+    if not s.startswith("auto") or "->" not in s:
+        return s
+    depth = 0
+    for i, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "-" and depth == 0 and s[i:i + 2] == "->":
+            ret = s[i + 2:].strip()
+            return ret + " " + s[4:i].strip()
+    return s
+
+
 def parse(s: str) -> T.CType:
     t = _cache.get(s)
     if t is None:
         try:
+            if "->" in s:
+                s2 = _trailing_return(s)
+                if s2 != s:
+                    t = parse(s2)
+                    _cache[s] = t
+                    return t
             t = CppParser(s).parse_type()
         except Exception:
             t = T.Unknown(s)

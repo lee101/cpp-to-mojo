@@ -115,7 +115,7 @@ def todo_ptr[T: AnyType](msg: StaticString) -> CPtr[T]:
 # ----------------------------------------------------------------------------- std::vector
 
 
-struct CppVector[T: Copyable](ImplicitlyCopyable, Movable, Sized):
+struct CppVector[T: Copyable & Deinitable](ImplicitlyCopyable, Movable, Sized):
     """std::vector<T>: contiguous heap storage; iterators are CPtr[T] like libc++'s pointers."""
 
     var _data: CPtr[Self.T]
@@ -439,6 +439,7 @@ struct CppString(ImplicitlyCopyable, Movable, Sized, Writable):
         self._grow(self._size + n)
         if n > 0:
             mem_copy(self._data + self._size, tmp._data, n)
+        deinit(tmp^)  # keep the copy alive until its bytes are copied (Mojo frees at last use)
         self._size += n
         self._data[self._size] = 0
         return self
@@ -576,7 +577,7 @@ def cpp_stof(s: CppString) -> Float32:
 # ----------------------------------------------------------------------------- std::array / pair / unique_ptr
 
 
-struct CppStdArray[T: Copyable, n: Int](ImplicitlyCopyable, Movable):
+struct CppStdArray[T: Copyable & Deinitable, n: Int](ImplicitlyCopyable, Movable):
     """std::array<T, n>."""
 
     var _a: Array[Self.T, Self.n]
@@ -586,6 +587,13 @@ struct CppStdArray[T: Copyable, n: Int](ImplicitlyCopyable, Movable):
 
     def __init__(out self, *, copy: Self):
         self._a = copy._a.copy()
+
+    @staticmethod
+    def of(var items: List[Self.T]) -> Self:
+        var r = Self(fill=items[0].copy())
+        for i in range(Self.n):
+            r._a[i] = items[i].copy()
+        return r^
 
     @always_inline
     def __getitem__[I: Indexer](ref self, i: I) -> ref[MutUntrackedOrigin] Self.T:
@@ -616,7 +624,7 @@ struct CppStdArray[T: Copyable, n: Int](ImplicitlyCopyable, Movable):
             self._a[i] = v.copy()
 
 
-struct CppPair[A: Copyable, B: Copyable](ImplicitlyCopyable, Movable):
+struct CppPair[A: Copyable & Deinitable, B: Copyable & Deinitable](ImplicitlyCopyable, Movable):
     """std::pair<A, B>."""
 
     var first: Self.A
@@ -687,7 +695,7 @@ def cpp_swap[T: Movable](mut a: T, mut b: T):
     swap(a, b)
 
 
-def cpp_sort[T: Comparable & ImplicitlyCopyable](first: CPtr[T], last: CPtr[T]):
+def cpp_sort[T: Comparable & ImplicitlyCopyable & Deinitable](first: CPtr[T], last: CPtr[T]):
     """std::sort (stable merge sort; equal elements keep their order)."""
     var n = last - first
     if n < 2:
@@ -1038,6 +1046,17 @@ def _payload(e: Error) -> String:
 
 def cpp_exception_message(e: Error) -> CppString:
     return CppString(_payload(e))
+
+
+def cpp_exception_cstr(e: Error) -> CPtr[Int8]:
+    """what() of a caught std exception: a C string that stays valid (never freed)."""
+    var s = _payload(e)
+    var n = s.byte_length()
+    var p = heap_zeroed[Int8](n + 1)
+    var src = s.unsafe_ptr()
+    for i in range(n):
+        p[i] = Int8(src[unsafe_offset=i])
+    return p
 
 
 def cpp_exception_number(e: Error) -> Float64:

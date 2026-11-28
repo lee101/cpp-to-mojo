@@ -253,8 +253,13 @@ class CppLowerer(L.FuncLowerer):
             self.emit_kills([x for x in sc if x[0] != exclude])
 
     def track_local(self, name, t, slot):
+        """Locals destroyed explicitly at the end of their C++ scope: objects with destructors
+        (C++ ordering is observable) and owners of heap memory that raw pointers may point
+        into (`s.c_str()`, `v.data()`): Mojo would otherwise free them after their last use."""
         rec = self.rec_of(t)
-        if rec is not None and getattr(rec, "needs_dtor", False):
+        if rec is not None and (getattr(rec, "needs_dtor", False) or getattr(rec, "owns_heap", False)):
+            self.scopes[-1].append((name, "slot" if slot else "value"))
+        elif self.env.is_std(t, "string") or self.env.is_std(t, "vector") or self.env.is_std(t, "unique_ptr"):
             self.scopes[-1].append((name, "slot" if slot else "value"))
 
     def has_kills(self, depth=0):
@@ -328,6 +333,9 @@ class CppLowerer(L.FuncLowerer):
             self.ind -= 1
             return
         e = self.expr(x)
+        if self.fi is not None and getattr(self.fi, "ref_origin", None) == "MutUntrackedOrigin":
+            self.emit(f"return addr_of({e.text})[]")
+            return
         self.emit(f"return {e.text}")
 
     def _return(self, n):
@@ -818,10 +826,12 @@ class CppLowerer(L.FuncLowerer):
         mname = callee.get("name")
         mi, mnode = self.method_for(callee.get("referencedMemberDecl"))
         bd = strip_noops(base)
+        while bd.get("kind") == "ImplicitCastExpr" and bd.get("castKind") in ("UncheckedDerivedToBase", "DerivedToBase", "NoOp"):
+            bd = strip_noops(_inner(bd)[0])
         if bd.get("kind") == "DeclRefExpr" and bd.get("referencedDecl", {}).get("id") in self.exc_vars:
             kindx, nm = self.exc_vars[bd["referencedDecl"]["id"]]
             if kindx == "std" and mname == "what":
-                return E(f"{nm}.c_str()", P_POST, ctype=rt)
+                return E(nm, P_ATOM, ctype=rt)
             raise Unsupported(f"exception method `{mname}`")
         if self.env.is_std(obj_t):
             obj = self.deref_lvalue(base) if arrow else self.expr(base).par(P_POST)
@@ -1022,6 +1032,23 @@ class CppLowerer(L.FuncLowerer):
             if not rec.fields:
                 return E(f"{self.rec_mojo(rec)}()", P_POST, ctype=t)
             return E(f"{self.rec_mojo(rec)}({', '.join(vals)})", P_POST, ctype=t)
+        if self.env.is_std(t, "array"):
+            items = L.init_items(n)
+            if len(items) == 1 and items[0].get("kind") == "InitListExpr":
+                items = L.init_items(items[0])
+            targs = self.env.std_args(t)
+            el = cparse(targs[0])
+            size = int(targs[1])
+            vals = [self.typed(self.val(self.init_value(it, el)), el).text for it in items]
+            vals += [self.zero_of(el)] * (size - len(vals))
+            return E(f"{self.mt(t)}.of([{', '.join(vals)}])", P_POST, ctype=t)
+        if self.env.is_std(t, "pair"):
+            items = L.init_items(n)
+            targs = self.env.std_args(t)
+            if len(items) == 2:
+                a = self.typed(self.val(self.init_value(items[0], cparse(targs[0]))), cparse(targs[0]))
+                b = self.typed(self.val(self.init_value(items[1], cparse(targs[1]))), cparse(targs[1]))
+                return E(f"{self.mt(t)}({a.text}, {b.text})", P_POST, ctype=t)
         if self.env.is_std(t):
             raise Unsupported("brace initialisation of a std library type")
         return super().x_InitListExpr(n, t)
@@ -1203,7 +1230,12 @@ class CppLowerer(L.FuncLowerer):
             raise Unsupported(rec.lambda_unsupported)
         caps = _inner(n)[1:-1]
         vals = []
-        for (fname, byref, did, cty), ce in zip(rec.captures, caps):
+        for ci, ((fname, byref, did, cty), ce) in enumerate(zip(rec.captures, caps)):
+            if ci in rec.init_capture_exprs:
+                if byref:
+                    raise Unsupported("by-reference init-capture")
+                vals.append(self.typed(self.val(self.init_value(ce, cty)), cty).text)
+                continue
             if fname == "_this":
                 if self.lambda_rec is not None:
                     vals.append("self._this")
@@ -1342,7 +1374,7 @@ class CppLowerer(L.FuncLowerer):
         q = canon(dt.name) if isinstance(dt, T.Named) else None
         name = self.fresh(decl.get("name") or "e")
         if q in EXC_HIERARCHY:
-            self.emit(f"var {name} = cpp_exception_message({err})")
+            self.emit(f"var {name} = cpp_exception_cstr({err})")
             self.exc_vars[decl["id"]] = ("std", name)
             return
         if self.env.is_integer(dt) or self.env.is_float(dt) or self.env.is_bool(dt):
@@ -1351,9 +1383,8 @@ class CppLowerer(L.FuncLowerer):
             self.var_types[decl["id"]] = dt
             return
         if self.env.is_pointer(dt):
-            self.emit(f"var {name} = cpp_exception_message({err})")
-            self.emit(f"var {name}_p = {name}.c_str()")
-            self.names[decl["id"]] = name + "_p"
+            self.emit(f"var {name} = cpp_exception_cstr({err})")
+            self.names[decl["id"]] = name
             self.var_types[decl["id"]] = dt
             return
         rec = self.rec_of(dt)
